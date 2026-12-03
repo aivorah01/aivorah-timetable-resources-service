@@ -58,11 +58,32 @@ jest.mock('../../services/resourcesStore', () => ({
   remove: jest.fn(async () => 1),
 }));
 jest.mock('../../services/storage', () => ({ uploadDocument: jest.fn(async () => 'https://cdn.test/doc.pdf') }));
+jest.mock('../../services/versionStore', () => ({ activateDue: jest.fn(async () => 0) }));
+// Edits go through manageOps.applyLiveChange (new version + checks + publish);
+// here it runs the route's change against mockLive and records the result.
+const mockLive = { value: null, applied: [] };
+jest.mock('../../services/manageOps', () => {
+  const actual = jest.requireActual('../../services/manageOps');
+  return {
+    OpError: actual.OpError,
+    loadContext: jest.fn(async () => ({
+      grades: [{ name: 'Grade 7', sections: [{ name: 'A', classTeacherEmail: 'home@s1.org' }, { name: 'B', classTeacherEmail: null }] }],
+      teachers: [{ id: 'u3', name: 'Zara Other' }, { id: 'u2', name: 'Asha Home' }],
+    })),
+    applyLiveChange: jest.fn(async (ctx, t, mutate, actor) => {
+      const next = mutate(mockLive.value);
+      mockLive.applied.push({ t, next, actor });
+      return { published: [{ id: 'v2' }] };
+    }),
+  };
+});
 
 const request = require('supertest');
 const supabase = require('../../services/supabase');
 const tt = require('../../services/timetableStore');
 const res = require('../../services/resourcesStore');
+const ops = require('../../services/manageOps');
+const lastApplied = () => mockLive.applied.at(-1);
 const app = require('../../index');
 
 // Token "<key>" signs in as USERS[key].
@@ -76,6 +97,8 @@ beforeEach(() => {
     return { data: USERS[key] || null, error: null };
   });
   tt.findTimetable.mockResolvedValue({ id: 'tt1', title: 'Grade 7 A Timetable', period_defs: PERIODS });
+  mockLive.value = null;
+  mockLive.applied = [];
   res.getFolder.mockResolvedValue(null);
 });
 
@@ -130,7 +153,8 @@ describe('timetable', () => {
   test('template: homeroom saves; validation rejects bad time and duplicate labels', async () => {
     const ok = await request(app).put('/timetable/template').set(as('homeroom')).send({ grade: 'Grade 7', section: 'A', periodDefs: PERIODS });
     expect(ok.status).toBe(200);
-    expect(tt.saveTemplate).toHaveBeenCalledWith(expect.objectContaining({ schoolId: 's1', updatedBy: 'home@s1.org' }));
+    expect(ops.applyLiveChange).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ targetKey: 'class:Grade 7|A' }), expect.any(Function), { email: 'home@s1.org', role: 'teacher' });
+    expect(lastApplied().next.periodDefs.map((p) => [p.code, p.type])).toEqual([['P1', 'class'], ['BRK', 'break']]);
     const badTime = await request(app).put('/timetable/template').set(as('homeroom'))
       .send({ grade: 'Grade 7', section: 'A', periodDefs: [{ code: 'P1', start: '8.50' }] });
     expect(badTime.status).toBe(400);
@@ -142,11 +166,19 @@ describe('timetable', () => {
     const body = { grade: 'Grade 7', section: 'A', day: 'MON', periodCode: 'P1', subject: 'Maths' };
     expect((await request(app).put('/timetable/slot').set(as('student')).send(body)).status).toBe(403);
     expect((await request(app).put('/timetable/slot').set(as('teacher')).send(body)).status).toBe(200);
-    expect(tt.upsertSlot).toHaveBeenCalledWith('tt1', 'MON', 'P1', expect.objectContaining({ subject_name: 'Maths' }), 'other@s1.org');
+    expect(lastApplied().next.entries).toEqual([expect.objectContaining({ day: 'MON', periodCode: 'P1', subject: 'Maths' })]);
+    expect(lastApplied().actor.email).toBe('other@s1.org');
     const clear = await request(app).put('/timetable/slot').set(as('teacher')).send({ ...body, subject: ' ' });
     expect(clear.body.cleared).toBe(true);
+    expect(lastApplied().next.entries).toEqual([]);
     expect((await request(app).put('/timetable/slot').set(as('teacher')).send({ ...body, periodCode: 'BRK' })).status).toBe(400);
     expect((await request(app).put('/timetable/slot').set(as('teacher')).send({ ...body, day: 'SUN' })).status).toBe(400);
+  });
+  test('slot: a conflict found by the checks -> 409 with the reason, nothing saved', async () => {
+    ops.applyLiveChange.mockRejectedValueOnce(new ops.OpError(409, 'Not saved: Zara Other is in Grade 7 A and Grade 7 B at Monday P1.'));
+    const r = await request(app).put('/timetable/slot').set(as('admin')).send({ grade: 'Grade 7', section: 'A', day: 'MON', periodCode: 'P1', subject: 'Maths', teacherId: 'u3' });
+    expect(r.status).toBe(409);
+    expect(r.body.error).toMatch(/Zara Other is in/);
   });
   test('slot: no bell schedule yet -> 409', async () => {
     tt.findTimetable.mockResolvedValueOnce(null);
@@ -187,23 +219,25 @@ describe('teacher timetable views', () => {
   test('slot teacher: admin or homeroom teacher may choose who takes the period', async () => {
     const body = { grade: 'Grade 7', section: 'A', day: 'MON', periodCode: 'P1', subject: 'Maths', teacherId: 'u3' };
     expect((await request(app).put('/timetable/slot').set(as('admin')).send(body)).status).toBe(200);
-    expect(tt.upsertSlot).toHaveBeenLastCalledWith('tt1', 'MON', 'P1', expect.objectContaining({ subject_name: 'Maths', teacher_id: 'u3' }), 'admin@s1.org');
+    expect(lastApplied().next.entries[0]).toMatchObject({ subject: 'Maths', teacherId: 'u3' });
     expect((await request(app).put('/timetable/slot').set(as('homeroom')).send({ ...body, teacherId: null })).status).toBe(200);
-    expect(tt.upsertSlot).toHaveBeenLastCalledWith('tt1', 'MON', 'P1', expect.objectContaining({ teacher_id: null }), 'home@s1.org');
+    expect(lastApplied().next.entries[0]).toMatchObject({ teacherId: null });
+    expect(lastApplied().actor.email).toBe('home@s1.org');
   });
 
   test('slot teacher: another teacher may edit the period but not choose its teacher', async () => {
     const body = { grade: 'Grade 7', section: 'A', day: 'MON', periodCode: 'P1', subject: 'Maths' };
     expect((await request(app).put('/timetable/slot').set(as('teacher')).send({ ...body, teacherId: 'u3' })).status).toBe(403);
+    mockLive.value = { periodDefs: PERIODS, entries: [{ id: 'e1', day: 'MON', periodId: 'P1', periodCode: 'P1', type: 'class', subject: 'Old', teacherId: 'u2' }] };
     expect((await request(app).put('/timetable/slot').set(as('teacher')).send(body)).status).toBe(200);
-    // left out -> the period keeps whoever it had
-    expect(tt.upsertSlot.mock.calls.at(-1)[3]).not.toHaveProperty('teacher_id');
+    // left out -> the period keeps whoever it had (and its entry id)
+    expect(lastApplied().next.entries).toEqual([expect.objectContaining({ id: 'e1', subject: 'Maths', teacherId: 'u2' })]);
   });
 
   test('slot teacher: a teacher from another school -> 400', async () => {
     const body = { grade: 'Grade 7', section: 'A', day: 'MON', periodCode: 'P1', subject: 'Maths', teacherId: 'someone-else' };
     expect((await request(app).put('/timetable/slot').set(as('admin')).send(body)).status).toBe(400);
-    expect(tt.upsertSlot).not.toHaveBeenCalled();
+    expect(ops.applyLiveChange).not.toHaveBeenCalled();
   });
 });
 

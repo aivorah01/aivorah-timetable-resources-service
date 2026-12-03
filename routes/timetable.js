@@ -9,6 +9,18 @@ const store = require('../services/timetableStore');
 const access = require('../services/classAccess');
 const { cleanPeriodDefs } = require('../services/periodDefs');
 const { buildTeacherTimetable } = require('../services/teacherTimetable');
+const ops = require('../services/manageOps');
+const vstore = require('../services/versionStore');
+const { classTarget, classLabel, normalizePeriodDefs, isTeachingPeriod } = require('../services/ttModel');
+
+// The edit endpoints below change the live timetable through a new version
+// that is conflict-checked and published in one step (manageOps.applyLiveChange).
+const classT = (grade, section) => ({ kind: 'class', target: { grade, section }, targetKey: classTarget(grade, section), label: classLabel(grade, section) });
+const opFail = (res, label, err, fallback) => {
+  if (err instanceof ops.OpError) return res.status(err.status).json({ error: err.message, ...err.body });
+  console.error(label, err.message);
+  return res.status(500).json({ error: fallback });
+};
 
 const router = express.Router();
 const DAYS = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
@@ -46,6 +58,7 @@ router.get('/mine', async (req, res) => {
   if (user.role !== 'teacher') return res.status(403).json({ error: 'Only teachers have a personal timetable' });
   if (!user.school_id) return res.json(emptyMine(user));
   try {
+    await vstore.activateDue(user.school_id);
     const timetables = await store.schoolTimetables(user.school_id);
     const slots = await store.teacherSlots(user.id, timetables.map((t) => t.id));
     const { periodDefs, slots: mine, clashes } = buildTeacherTimetable(timetables, slots, { id: user.id, name: user.name });
@@ -87,6 +100,7 @@ router.get('/', async (req, res) => {
     if (!access.canViewClass(user, children, grade, section)) {
       return res.status(403).json({ error: 'Not allowed to view this timetable' });
     }
+    if (user.school_id) await vstore.activateDue(user.school_id);
     const grades = await buildGradesSectionsView(user.school_id);
     const tt = await store.findTimetable(user.school_id, grade, section);
     const slots = tt ? await store.loadSlots(tt.id) : [];
@@ -126,17 +140,23 @@ router.put('/template', async (req, res) => {
   if (error) return res.status(400).json({ error });
 
   try {
-    const grades = await buildGradesSectionsView(user.school_id);
-    if (!access.canManageTemplate(user, grades, grade, section)) {
+    const ctx = await ops.loadContext(user.school_id);
+    if (!access.canManageTemplate(user, ctx.grades, grade, section)) {
       return res.status(403).json({ error: 'Only a school admin or the homeroom teacher can edit the bell schedule' });
     }
-    const timetableId = await store.saveTemplate({
-      schoolId: user.school_id, grade, section, title, periodDefs: clean, updatedBy: user.email,
-    });
-    res.json({ ok: true, timetableId });
+    const out = await ops.applyLiveChange(ctx, classT(grade, section), (live) => {
+      const idByCode = new Map((live ? live.periodDefs : []).map((p) => [p.code, p.id]));
+      const defs = normalizePeriodDefs(clean).map((p) => ({ ...p, id: idByCode.get(p.code) || p.code }));
+      const teaching = new Set(defs.filter(isTeachingPeriod).map((p) => p.code));
+      const lost = (live ? live.entries : []).filter((e) => e.type !== 'free' && !teaching.has(e.periodCode));
+      if (lost.length) {
+        throw new ops.OpError(409, `Lessons are set in ${[...new Set(lost.map((e) => e.periodCode))].join(', ')}. Clear them first, or change periods in Timetable > Period Settings.`);
+      }
+      return { title: title || live?.title, periodDefs: defs, workingDays: live?.workingDays, entries: live ? live.entries : [] };
+    }, { email: user.email, role: user.role });
+    res.json({ ok: true, versionId: out.published[0]?.id });
   } catch (err) {
-    console.error('[PUT /timetable/template]', err.message);
-    res.status(500).json({ error: 'Failed to save the bell schedule' });
+    opFail(res, '[PUT /timetable/template]', err, 'Failed to save the bell schedule');
   }
 });
 
@@ -152,7 +172,8 @@ router.put('/slot', async (req, res) => {
   if (!DAYS.includes(day)) return res.status(400).json({ error: 'Invalid day' });
 
   try {
-    const grades = await buildGradesSectionsView(user.school_id);
+    const ctx = await ops.loadContext(user.school_id);
+    const grades = ctx.grades;
     if (!access.canEditSlot(user, grades, grade, section)) {
       return res.status(403).json({ error: 'Not allowed to edit this timetable' });
     }
@@ -161,36 +182,39 @@ router.put('/slot', async (req, res) => {
     const period = (tt.period_defs || []).find((p) => p.code === periodCode);
     if (!period || period.isBreak) return res.status(400).json({ error: 'Unknown period' });
 
-    const fields = {};
-    if (Object.prototype.hasOwnProperty.call(req.body || {}, 'teacherId')) {
+    const hasTeacher = Object.prototype.hasOwnProperty.call(req.body || {}, 'teacherId');
+    let teacherId;
+    if (hasTeacher) {
       if (!access.canManageTemplate(user, grades, grade, section)) {
         return res.status(403).json({ error: 'Only a school admin or the homeroom teacher can choose who takes a period' });
       }
-      const teacherId = req.body.teacherId || null;
-      if (teacherId) {
-        const teachers = await store.schoolTeachers(user.school_id);
-        if (!teachers.some((t) => t.id === teacherId)) return res.status(400).json({ error: 'That teacher is not in your school' });
-      }
-      fields.teacher_id = teacherId;
+      teacherId = req.body.teacherId || null;
+      if (teacherId && !ctx.teachers.some((t) => t.id === teacherId)) return res.status(400).json({ error: 'That teacher is not in your school' });
     }
 
     const subject = String(req.body?.subject || '').trim();
-    if (!subject) {
-      await store.deleteSlot(tt.id, day, periodCode);
-      return res.json({ ok: true, cleared: true });
-    }
-    await store.upsertSlot(tt.id, day, periodCode, {
-      subject_name: subject,
-      room_name: String(req.body?.room || '').trim() || null,
-      material_url: req.body?.materialUrl || null,
-      material_name: req.body?.materialName || null,
-      color: String(req.body?.color || '').trim() || null,
-      ...fields,
-    }, user.email);
-    res.json({ ok: true });
+    await ops.applyLiveChange(ctx, classT(grade, section), (live) => {
+      const base = live || { periodDefs: normalizePeriodDefs(tt.period_defs), entries: [] };
+      const same = (e) => e.day === day && e.periodCode === periodCode;
+      const old = base.entries.find(same) || null;
+      const entries = base.entries.filter((e) => !same(e));
+      if (subject) {
+        entries.push({
+          ...(old || {}),
+          day, periodId: old?.periodId || periodCode, periodCode, type: old?.type || 'class',
+          subject,
+          room: String(req.body?.room || '').trim(),
+          materialUrl: req.body?.materialUrl || null,
+          materialName: req.body?.materialName || null,
+          color: String(req.body?.color || '').trim() || null,
+          teacherId: hasTeacher ? teacherId : (old?.teacherId || null),
+        });
+      }
+      return { periodDefs: base.periodDefs, workingDays: base.workingDays, entries };
+    }, { email: user.email, role: user.role });
+    res.json(subject ? { ok: true } : { ok: true, cleared: true });
   } catch (err) {
-    console.error('[PUT /timetable/slot]', err.message);
-    res.status(500).json({ error: 'Failed to save the slot' });
+    opFail(res, '[PUT /timetable/slot]', err, 'Failed to save the slot');
   }
 });
 

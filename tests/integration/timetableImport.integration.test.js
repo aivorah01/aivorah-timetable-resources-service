@@ -23,6 +23,15 @@ jest.mock('../../services/timetableStore', () => ({
   saveTemplate: jest.fn(async () => 'tt1'),
   replaceSlots: jest.fn(),
 }));
+const mockApplied = [];
+jest.mock('../../services/manageOps', () => {
+  const actual = jest.requireActual('../../services/manageOps');
+  return {
+    OpError: actual.OpError,
+    loadContext: jest.fn(async () => ({ grades: [], teachers: [] })),
+    applyLiveChange: jest.fn(async (ctx, t, mutate, actor) => { mockApplied.push({ t, next: mutate(null), actor }); return { published: [{ id: 'v1' }] }; }),
+  };
+});
 jest.mock('../../services/timetableImport/pdfReader', () => {
   class ExtractionUnavailableError extends Error {}
   return { readPdfAsJson: jest.fn(), ExtractionUnavailableError };
@@ -32,6 +41,7 @@ const request = require('supertest');
 const supabase = require('../../services/supabase');
 const store = require('../../services/timetableStore');
 const gemini = require('../../services/timetableImport/pdfReader');
+const ops = require('../../services/manageOps');
 const app = require('../../index');
 
 const as = (key) => ({ Authorization: `Bearer ${key}` });
@@ -48,6 +58,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   supabase._chain.maybeSingle.mockImplementation(async () => ({ data: USERS[String(supabase._chain._email).replace('@token', '')] || null, error: null }));
   gemini.readPdfAsJson.mockResolvedValue(MODEL_OUTPUT);
+  mockApplied.length = 0;
 });
 
 describe('POST /timetable/import/preview', () => {
@@ -88,8 +99,12 @@ describe('POST /timetable/import/commit', () => {
     const r = await request(app).post('/timetable/import/commit').set(as('admin')).send({ timetables: [body('Grade 7', 'A'), body('Grade 7', 'B')] });
     expect(r.status).toBe(200);
     expect(r.body.saved).toBe(2);
-    expect(store.saveTemplate).toHaveBeenCalledWith(expect.objectContaining({ schoolId: 's1', grade: 'Grade 7', section: 'A', updatedBy: 'admin@s1.org' }));
-    expect(store.replaceSlots).toHaveBeenCalledWith('tt1', [{ day: 'MON', periodCode: 'P1', subject: 'Maths', room: '', teacherId: 't1' }], 'admin@s1.org');
+    // Each class is published as a new, conflict-checked version (never written straight to the live tables).
+    expect(store.saveTemplate).not.toHaveBeenCalled();
+    expect(mockApplied.map((a) => a.t.targetKey)).toEqual(['class:Grade 7|A', 'class:Grade 7|B']);
+    expect(mockApplied[0].actor.email).toBe('admin@s1.org');
+    expect(mockApplied[0].next.entries).toEqual([expect.objectContaining({ day: 'MON', periodCode: 'P1', subject: 'Maths', room: '', teacherId: 't1' })]);
+    expect(mockApplied[0].next.source).toBe('pdf');
   });
 
   test('homeroom teacher: own class saved, other class refused', async () => {
@@ -104,7 +119,14 @@ describe('POST /timetable/import/commit', () => {
     });
     expect(r.body.results.map((x) => x.ok)).toEqual([false, false]);
     expect(r.body.results[0].error).toMatch(/not a class in this school/);
-    expect(store.saveTemplate).not.toHaveBeenCalled();
+    expect(ops.applyLiveChange).not.toHaveBeenCalled();
+  });
+
+  test('a class blocked by a conflict is reported, the others still save', async () => {
+    ops.applyLiveChange.mockRejectedValueOnce(new ops.OpError(409, 'Not saved: Anita Rao is in Grade 7 A and Grade 8 A at Monday P1.'));
+    const r = await request(app).post('/timetable/import/commit').set(as('admin')).send({ timetables: [body('Grade 7', 'A'), body('Grade 7', 'B')] });
+    expect(r.body.results.map((x) => x.ok)).toEqual([false, true]);
+    expect(r.body.results[0].error).toMatch(/Anita Rao is in/);
   });
 
   test('empty list -> 400; parent -> 403', async () => {
