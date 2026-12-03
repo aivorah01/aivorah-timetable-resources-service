@@ -1,12 +1,13 @@
 // Data access for resource_folders / resource_files, always within one school.
 const supabase = require('./supabase');
 
-async function childrenScopes(parentEmail) {
-  const { data } = await supabase
+async function childrenScopes(parentEmail, schoolId) {
+  const { data, error } = await supabase
     .from('parent_children')
-    .select('users!parent_children_child_id_fkey(grade, curriculum)')
+    .select('users!parent_children_child_id_fkey(grade, section, curriculum, school_id)')
     .eq('parent_email', parentEmail);
-  return (data || []).map((r) => r.users).filter(Boolean);
+  if (error) throw error;
+  return (data || []).map((r) => r.users).filter((child) => child?.school_id === schoolId);
 }
 
 async function listFolders(schoolId, parentId) {
@@ -32,6 +33,13 @@ async function getFolder(schoolId, id) {
     .from('resource_folders').select('id, name, scope, parent_folder_id')
     .eq('id', id).eq('school_id', schoolId).maybeSingle();
   return data || null;
+}
+
+async function getFileScope(schoolId, id) {
+  const { data, error } = await supabase.from('resource_files').select('scope')
+    .eq('id', id).eq('school_id', schoolId).maybeSingle();
+  if (error) throw error;
+  return data?.scope || null;
 }
 
 async function namesByEmail(emails) {
@@ -63,4 +71,4 @@ async function remove(table, schoolId, id) {
   return (data || []).length;
 }
 
-module.exports = { childrenScopes, listFolders, listFiles, getFolder, namesByEmail, createFolder, createFile, remove };
+module.exports = { childrenScopes, listFolders, listFiles, getFolder, getFileScope, namesByEmail, createFolder, createFile, remove };

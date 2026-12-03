@@ -51,6 +51,7 @@ jest.mock('../../services/resourcesStore', () => ({
   listFolders: jest.fn(async () => []),
   listFiles: jest.fn(async () => []),
   getFolder: jest.fn(),
+  getFileScope: jest.fn(),
   namesByEmail: jest.fn(async () => new Map()),
   createFolder: jest.fn(async () => 'f1'),
   createFile: jest.fn(async () => 'file1'),
