@@ -12,6 +12,8 @@ const access = require('../services/classAccess');
 const { cleanPeriodDefs } = require('../services/periodDefs');
 const { extractTimetables } = require('../services/timetableImport/extract');
 const { ExtractionUnavailableError } = require('../services/timetableImport/pdfReader');
+const ops = require('../services/manageOps');
+const { classTarget, classLabel } = require('../services/ttModel');
 
 const router = express.Router();
 const DAYS = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
@@ -87,6 +89,8 @@ router.post('/commit', requireImporter, async (req, res) => {
   try {
     const [grades, teachers] = await Promise.all([buildGradesSectionsView(user.school_id), store.schoolTeachers(user.school_id)]);
     const teacherIds = new Set(teachers.map((t) => t.id));
+    let ctxPromise = null;
+    const getCtx = () => (ctxPromise = ctxPromise || ops.loadContext(user.school_id));
     const results = [];
     for (const t of list) {
       const grade = String(t?.grade || '').trim();
@@ -102,13 +106,18 @@ router.post('/commit', requireImporter, async (req, res) => {
       const { periods, error } = cleanPeriodDefs(t.periodDefs);
       if (error || !periods.length) { results.push({ grade, section, ok: false, error: error || 'No periods' }); continue; }
       try {
-        const timetableId = await store.saveTemplate({
-          schoolId: user.school_id, grade, section, title: t.title || `${label} Timetable`, periodDefs: periods, updatedBy: user.email,
-        });
+        // Published as a new version after the conflict checks (all-or-nothing per class).
         const slots = cleanSlots(t.slots, periods, teacherIds);
-        await store.replaceSlots(timetableId, slots, user.email);
+        const ctx = await getCtx();
+        await ops.applyLiveChange(ctx, { kind: 'class', target: { grade, section }, targetKey: classTarget(grade, section), label: classLabel(grade, section) }, () => ({
+          title: t.title || `${label} Timetable`,
+          periodDefs: periods,
+          entries: slots.map((x) => ({ day: x.day, periodId: x.periodCode, periodCode: x.periodCode, type: 'class', subject: x.subject, room: x.room, teacherId: x.teacherId })),
+          source: 'pdf',
+        }), { email: user.email, role: user.role });
         results.push({ grade, section, ok: true, periods: periods.length, slots: slots.length });
       } catch (err) {
+        if (err instanceof ops.OpError) { results.push({ grade, section, ok: false, error: err.message }); continue; }
         console.error('[POST /timetable/import/commit]', label, err.message);
         results.push({ grade, section, ok: false, error: 'Failed to save' });
       }

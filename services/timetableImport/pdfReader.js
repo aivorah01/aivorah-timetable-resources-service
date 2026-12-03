@@ -4,6 +4,8 @@ const { readWithVisionChat } = require('./visionChat');
 const { pdfToJpegs } = require('./pdfImages');
 
 class ExtractionUnavailableError extends Error {}
+// No AI provider key is set on this server: retrying will not help.
+class ExtractionNotConfiguredError extends ExtractionUnavailableError {}
 
 const list = (v, fallback) => (v || fallback).split(',').map((m) => m.trim()).filter(Boolean);
 
@@ -31,6 +33,10 @@ Reply with JSON only, no other text, matching this JSON schema: ${JSON.stringify
 
 async function readPdfAsJson(pdfBuffer, prompt, schema) {
   const errors = [];
+  if (!process.env.GEMINI_API_KEY && visionProviders().every((p) => !p.key)) {
+    console.warn('[timetable-import] no AI provider key is configured (GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY)');
+    throw new ExtractionNotConfiguredError('PDF reading is not set up on this server. Upload the .xlsx or .csv template instead.');
+  }
   try {
     return await readWithGemini(pdfBuffer, prompt, schema);
   } catch (err) {
@@ -53,4 +59,4 @@ async function readPdfAsJson(pdfBuffer, prompt, schema) {
   throw new ExtractionUnavailableError("Couldn't read the PDF right now. Please try again in a few minutes.");
 }
 
-module.exports = { readPdfAsJson, ExtractionUnavailableError };
+module.exports = { readPdfAsJson, ExtractionUnavailableError, ExtractionNotConfiguredError };
