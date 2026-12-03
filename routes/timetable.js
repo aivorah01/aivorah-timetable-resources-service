@@ -101,7 +101,10 @@ router.get('/', async (req, res) => {
       return res.status(403).json({ error: 'Not allowed to view this timetable' });
     }
     if (user.school_id) await vstore.activateDue(user.school_id);
-    const grades = await buildGradesSectionsView(user.school_id);
+    const [grades, mine] = await Promise.all([
+      buildGradesSectionsView(user.school_id),
+      user.role === 'teacher' ? vstore.teacherAssignments(user.school_id, user.id) : [],
+    ]);
     const tt = await store.findTimetable(user.school_id, grade, section);
     const slots = tt ? await store.loadSlots(tt.id) : [];
     const names = await store.namesById([...new Set(slots.map((s) => s.teacher_id).filter(Boolean))]);
@@ -119,7 +122,7 @@ router.get('/', async (req, res) => {
       })),
       permissions: {
         canManageTemplate: access.canManageTemplate(user, grades, grade, section),
-        canEditSlot: access.canEditSlot(user, grades, grade, section),
+        canEditSlot: access.canEditSlot(user, grades, grade, section, mine),
         // Who takes the period: school admin or the class's homeroom teacher.
         canAssignTeacher: access.canManageTemplate(user, grades, grade, section),
       },
@@ -174,9 +177,13 @@ router.put('/slot', async (req, res) => {
   try {
     const ctx = await ops.loadContext(user.school_id);
     const grades = ctx.grades;
-    if (!access.canEditSlot(user, grades, grade, section)) {
-      return res.status(403).json({ error: 'Not allowed to edit this timetable' });
+    const mine = user.role === 'teacher' ? await vstore.teacherAssignments(user.school_id, user.id) : [];
+    if (!access.canEditSlot(user, grades, grade, section, mine)) {
+      return res.status(403).json({ error: "Only this class's Home Class teacher, its assigned subject teachers or a school admin can edit its timetable" });
     }
+    // A subject teacher (not the Home Class teacher) changes only periods of their own subjects.
+    const ownOnly = !access.canManageTemplate(user, grades, grade, section);
+    const ownSubjects = access.assignedSubjects(mine, grade, section).map((x) => x.toLowerCase());
     const tt = await store.findTimetable(user.school_id, grade, section);
     if (!tt) return res.status(409).json({ error: 'Set up the bell schedule for this class first.' });
     const period = (tt.period_defs || []).find((p) => p.code === periodCode);
@@ -197,6 +204,9 @@ router.put('/slot', async (req, res) => {
       const base = live || { periodDefs: normalizePeriodDefs(tt.period_defs), entries: [] };
       const same = (e) => e.day === day && e.periodCode === periodCode;
       const old = base.entries.find(same) || null;
+      if (ownOnly && ((old && !ownSubjects.includes(String(old.subject || '').toLowerCase())) || (subject && !ownSubjects.includes(subject.toLowerCase())))) {
+        throw new ops.OpError(403, 'You can only change periods of the subjects you are assigned in this class.');
+      }
       const entries = base.entries.filter((e) => !same(e));
       if (subject) {
         entries.push({

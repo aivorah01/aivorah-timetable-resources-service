@@ -18,8 +18,9 @@ class OpError extends Error {
 
 // Everything the checks and pickers need about a school, loaded once per request.
 async function loadContext(schoolId) {
-  const [grades, teachers, settings, school] = await Promise.all([
+  const [grades, teachers, settings, school, assignments] = await Promise.all([
     buildGradesSectionsView(schoolId), store.schoolTeachers(schoolId), store.periodSettings(schoolId), store.school(schoolId),
+    store.activeAssignments(schoolId),
   ]);
   const classes = [];
   for (const g of grades.filter((x) => !x.archived)) {
@@ -31,7 +32,7 @@ async function loadContext(schoolId) {
     c.label = classLabel(c.grade, c.section);
     c.programme = programmeOf(c.grade, school.curriculum);
   }
-  return { schoolId, grades, classes, teachers, settings, school, curriculum: school.curriculum };
+  return { schoolId, grades, classes, teachers, settings, school, curriculum: school.curriculum, assignments };
 }
 
 function findClass(ctx, grade, section) {
@@ -164,7 +165,7 @@ async function validateDrafts(ctx, drafts) {
     store.listVersions(ctx.schoolId, { statuses: ['draft'], full: true }),
     store.schoolRevision(ctx.schoolId),
   ]);
-  const result = checkTimetables({ candidates: drafts, live: liveAll, pending, teachers: ctx.teachers, classes: ctx.classes });
+  const result = checkTimetables({ candidates: drafts, live: liveAll, pending, teachers: ctx.teachers, classes: ctx.classes, assignments: ctx.assignments });
   return { ...result, checkedAt: new Date().toISOString(), schoolRevision: revision };
 }
 

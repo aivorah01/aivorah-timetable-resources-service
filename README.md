@@ -23,7 +23,7 @@ token's email; nothing about identity or school is read from the request.
 | `GET /timetable/mine` | teachers; their own week — every period they teach in any class of the school, one grid, each period with the class to go to (+ `clashes` for double-booked periods) |
 | `GET /timetable/teachers` | teachers, school admins; the school's teachers (to choose who takes a period) |
 | `PUT /timetable/template` | school admin, or the class's homeroom teacher — published as a new version after the sync checks (409 with the reason when blocked, or while an admin draft is open) |
-| `PUT /timetable/slot` | template managers, or any teacher in the school; `teacherId` (who takes the period) only template managers — same checks and versioning as above |
+| `PUT /timetable/slot` | template managers, or a teacher assigned to teach in the class (Teaching Classes) for periods of their own subjects; `teacherId` (who takes the period) only template managers — same checks and versioning as above |
 | `POST /timetable/import/preview` (multipart `file`, PDF ≤ 10 MB) | school admins, teachers — reads every class timetable in the PDF and matches it to the school's classes; saves nothing |
 | `POST /timetable/import/commit` | school admin (any class) or homeroom teacher (own class) — each class published as a new checked version |
 | **Timetable management** (`/timetable/manage/*`) | **school admins / super admins of their own school only** |
@@ -37,6 +37,8 @@ token's email; nothing about identity or school is read from the request.
 | `GET /versions?kind=…`, `GET /versions/:id`, `POST /versions/:id/restore` | history; restore makes a draft to review and publish |
 | `GET /template?kind=…&format=xlsx|csv&blank=1` | template built from the bell schedule, prefilled with the live timetable; XLSX has dropdowns from school data |
 | `POST /upload` (multipart `file` .xlsx/.csv, or .pdf for a class; `kind`, target, `replaceDraft`) | reads the file into the draft with row-by-row issues and the checks; publishes nothing |
+| `GET /assignments?grade=&section=` | Teaching Classes per class: Home Class teacher, assignments with periods a week, lessons without / not assigned a teacher |
+| `POST /assignments/:id/end` `{ action: unassign|reassign, toTeacherId?, revision, acknowledgeWarnings }` | ends a Teaching Class whose periods still use it: its periods go to another assigned teacher or stay without one, teacher timetables follow, all checked and published with the assignment ending in one transaction (aivorah-db `teacher_assignment_end`) |
 | **Portal views** (`/timetable/view/*`) | published (effective) versions only |
 | `GET /class?grade=&section=&childId=` | student: own class; parent: a linked child's class; teacher/admin: any class of the school |
 | `GET /children` | parent: linked children |
@@ -77,7 +79,7 @@ npm test
 AIVORAH_DB_DIR=../aivorah-db npm run test:db   # real routes on PGlite with every aivorah-db migration
 ```
 
-Needs aivorah-db migration **0040_timetable_management.sql** (versions, period settings, publish functions).
+Needs aivorah-db migrations **0040_timetable_management.sql** (versions, period settings, publish functions) and **0041_teacher_class_assignments.sql** (Teaching Classes). The checks block a lesson whose teacher is not assigned that class + subject (`teacher_not_assigned`).
 Check order of days: `SCHOOL_TZ` (default `Asia/Kolkata`) decides "today" for effective dates.
 
 Environment: `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`,

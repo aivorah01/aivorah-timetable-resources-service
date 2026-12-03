@@ -21,7 +21,13 @@ describe('canManageTemplate', () => {
 });
 
 describe('canEditSlot', () => {
-  test('any teacher in the school', () => expect(access.canEditSlot(teacher, grades, 'Grade 7', 'B')).toBe(true));
+  const mine = [{ grade: 'Grade 7', section: 'B', subject: 'Maths' }];
+  test('a teacher assigned to teach in the class (Teaching Classes)', () => expect(access.canEditSlot(teacher, grades, 'Grade 7', 'B', mine)).toBe(true));
+  test('a teacher not assigned there: no (not any teacher of the school any more)', () => {
+    expect(access.canEditSlot(teacher, grades, 'Grade 7', 'B')).toBe(false);
+    expect(access.canEditSlot(teacher, grades, 'Grade 7', 'A', mine)).toBe(false);
+  });
+  test('assigned subjects are per class', () => expect(access.assignedSubjects(mine, 'grade 7', 'b')).toEqual(['Maths']));
   test('student and parent never', () => {
     expect(access.canEditSlot(student, grades, 'Grade 7', 'A')).toBe(false);
     expect(access.canEditSlot(parent, grades, 'Grade 7', 'A')).toBe(false);

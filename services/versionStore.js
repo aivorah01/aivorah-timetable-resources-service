@@ -159,6 +159,49 @@ async function deletePeriodSettings(schoolId, scope) {
   raise(error);
 }
 
+// ------------------------------------------------- teaching classes (0041)
+async function activeAssignments(schoolId) {
+  const { data, error } = await supabase.from('teacher_class_assignments')
+    .select('id, teacher_id, grade, section, subject, revision, status')
+    .eq('school_id', schoolId).eq('status', 'active');
+  raise(error);
+  return (data || []).map((a) => ({ id: a.id, teacherId: a.teacher_id, grade: a.grade, section: a.section, subject: a.subject, revision: a.revision }));
+}
+
+// One teacher's own active Teaching Classes.
+async function teacherAssignments(schoolId, teacherId) {
+  if (!schoolId || !teacherId) return [];
+  const { data, error } = await supabase.from('teacher_class_assignments').select('grade, section, subject')
+    .eq('school_id', schoolId).eq('teacher_id', teacherId).eq('status', 'active');
+  raise(error);
+  return data || [];
+}
+
+async function getAssignment(schoolId, id) {
+  const { data, error } = await supabase.from('teacher_class_assignments')
+    .select('id, teacher_id, grade, section, subject, revision, status')
+    .eq('school_id', schoolId).eq('id', id).maybeSingle();
+  raise(error);
+  return data ? { id: data.id, teacherId: data.teacher_id, grade: data.grade, section: data.section, subject: data.subject, revision: data.revision, status: data.status } : null;
+}
+
+// Ends an assignment and publishes the given drafts in ONE transaction (aivorah-db 0041).
+async function endAssignment(schoolId, { assignmentId, revision, actor, reason, drafts, schoolRevision }) {
+  const { data, error } = await supabase.rpc('teacher_assignment_end', {
+    p_school_id: schoolId, p_assignment_id: assignmentId, p_revision: revision, p_actor: actor, p_reason: reason || null,
+    p_version_ids: drafts.map((d) => d.id), p_version_revisions: drafts.map((d) => d.revision),
+    p_school_revision: drafts.length ? schoolRevision : null, p_today: todayIn(),
+  });
+  if (error) {
+    const m = String(error.message || '');
+    if (/TA_STALE|TA_NOT_ACTIVE/.test(m)) throw new StaleError('This teaching class was changed by someone else. Reload and try again.', { reason: 'assignment' });
+    if (/TT_STALE_SCHOOL/.test(m)) throw new StaleError('Another timetable was published meanwhile. Try again.', { reason: 'school' });
+    if (/TT_STALE/.test(m) || /TT_NOT_DRAFT/.test(m)) throw new StaleError('The timetable changed meanwhile. Reload and try again.', { reason: 'timetable' });
+    throw new Error(m);
+  }
+  return data;
+}
+
 // ---------------------------------------------------------- school lookups
 async function schoolTeachers(schoolId) {
   const { data, error } = await supabase.from('users').select('id, name, email, status')
@@ -204,7 +247,7 @@ async function childrenOf(parentEmail) {
 }
 
 module.exports = {
-  StaleError, getVersion, listVersions, liveVersions, liveVersion, headVersion, openDraft, nextVersionNo, insertDraft, updateDraft,
+  StaleError, activeAssignments, teacherAssignments, getAssignment, endAssignment, getVersion, listVersions, liveVersions, liveVersion, headVersion, openDraft, nextVersionNo, insertDraft, updateDraft,
   setValidation, publish, activateDue, schoolRevision, periodSettings, savePeriodSettings, deletePeriodSettings,
   schoolTeachers, teacherSubjects, school, classStudentIds, childrenOf,
 };

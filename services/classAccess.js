@@ -5,7 +5,8 @@
  *
  *   VIEW     students of the class, parents of a child in it, any teacher/admin in the school
  *   TEMPLATE school admin, or the class's homeroom teacher
- *   SLOT     template managers, or any teacher in the school
+ *   SLOT     template managers, or a teacher assigned to teach in the class
+ *            (Teaching Classes) — only periods of their own subjects there
  */
 
 const ADMIN_ROLES = ['school_admin', 'super_admin'];
@@ -31,9 +32,16 @@ function canManageTemplate(user, grades, grade, section) {
   return isAdmin(user) || isHomeroomTeacher(user, grades, grade, section);
 }
 
-function canEditSlot(user, grades, grade, section) {
+// assignments: the user's own active Teaching Classes [{ grade, section, subject }].
+function assignedSubjects(assignments, grade, section) {
+  return (assignments || []).filter((a) => norm(a.grade).toLowerCase() === norm(grade).toLowerCase()
+    && norm(a.section).toLowerCase() === norm(section).toLowerCase()).map((a) => norm(a.subject));
+}
+
+function canEditSlot(user, grades, grade, section, assignments = []) {
   if (!user || !user.school_id) return false;
-  return canManageTemplate(user, grades, grade, section) || user.role === 'teacher';
+  if (canManageTemplate(user, grades, grade, section)) return true;
+  return user.role === 'teacher' && assignedSubjects(assignments, grade, section).length > 0;
 }
 
 // children: [{ grade, section }] of a parent's linked children.
@@ -73,5 +81,5 @@ function classesFor(user, grades, children) {
 
 module.exports = {
   MANAGER_ROLES, isAdmin, isManager, findSection, isHomeroomTeacher,
-  canManageTemplate, canEditSlot, canViewClass, classesFor,
+  canManageTemplate, canEditSlot, assignedSubjects, canViewClass, classesFor,
 };
