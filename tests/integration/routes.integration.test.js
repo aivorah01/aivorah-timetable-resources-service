@@ -58,7 +58,11 @@ jest.mock('../../services/resourcesStore', () => ({
   remove: jest.fn(async () => 1),
 }));
 jest.mock('../../services/storage', () => ({ uploadDocument: jest.fn(async () => 'https://cdn.test/doc.pdf') }));
-jest.mock('../../services/versionStore', () => ({ activateDue: jest.fn(async () => 0) }));
+// u3 ("teacher") is assigned Maths in Grade 7 A (Teaching Classes); nobody else has assignments.
+jest.mock('../../services/versionStore', () => ({
+  activateDue: jest.fn(async () => 0),
+  teacherAssignments: jest.fn(async (_s, id) => (id === 'u3' ? [{ grade: 'Grade 7', section: 'A', subject: 'Maths' }] : [])),
+}));
 // Edits go through manageOps.applyLiveChange (new version + checks + publish);
 // here it runs the route's change against mockLive and records the result.
 const mockLive = { value: null, applied: [] };
@@ -228,10 +232,19 @@ describe('teacher timetable views', () => {
   test('slot teacher: another teacher may edit the period but not choose its teacher', async () => {
     const body = { grade: 'Grade 7', section: 'A', day: 'MON', periodCode: 'P1', subject: 'Maths' };
     expect((await request(app).put('/timetable/slot').set(as('teacher')).send({ ...body, teacherId: 'u3' })).status).toBe(403);
-    mockLive.value = { periodDefs: PERIODS, entries: [{ id: 'e1', day: 'MON', periodId: 'P1', periodCode: 'P1', type: 'class', subject: 'Old', teacherId: 'u2' }] };
-    expect((await request(app).put('/timetable/slot').set(as('teacher')).send(body)).status).toBe(200);
+    mockLive.value = { periodDefs: PERIODS, entries: [{ id: 'e1', day: 'MON', periodId: 'P1', periodCode: 'P1', type: 'class', subject: 'Maths', room: 'R1', teacherId: 'u3' }] };
+    expect((await request(app).put('/timetable/slot').set(as('teacher')).send({ ...body, room: 'R2' })).status).toBe(200);
     // left out -> the period keeps whoever it had (and its entry id)
-    expect(lastApplied().next.entries).toEqual([expect.objectContaining({ id: 'e1', subject: 'Maths', teacherId: 'u2' })]);
+    expect(lastApplied().next.entries).toEqual([expect.objectContaining({ id: 'e1', subject: 'Maths', room: 'R2', teacherId: 'u3' })]);
+  });
+
+  test('slot: a subject teacher cannot change another subject period, nor a class they are not assigned to', async () => {
+    const body = { grade: 'Grade 7', section: 'A', day: 'MON', periodCode: 'P1', subject: 'Maths' };
+    mockLive.value = { periodDefs: PERIODS, entries: [{ id: 'e1', day: 'MON', periodId: 'P1', periodCode: 'P1', type: 'class', subject: 'English', teacherId: 'u2' }] };
+    const other = await request(app).put('/timetable/slot').set(as('teacher')).send(body);
+    expect(other.status).toBe(403);
+    expect(other.body.error).toMatch(/subjects you are assigned/);
+    expect((await request(app).put('/timetable/slot').set(as('teacher')).send({ ...body, section: 'B' })).status).toBe(403);
   });
 
   test('slot teacher: a teacher from another school -> 400', async () => {

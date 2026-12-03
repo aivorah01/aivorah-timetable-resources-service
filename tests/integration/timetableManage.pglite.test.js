@@ -14,7 +14,7 @@ const path = require('path');
 const DB_DIR = process.env.AIVORAH_DB_DIR || path.join(__dirname, '..', '..', '..', 'aivorah-db');
 const MIGRATIONS = path.join(DB_DIR, 'supabase', 'migrations');
 const VM_MODULES = `${process.execArgv.join(' ')} ${process.env.NODE_OPTIONS || ''}`.includes('--experimental-vm-modules');
-const READY = VM_MODULES && fs.existsSync(path.join(MIGRATIONS, '0040_timetable_management.sql'));
+const READY = VM_MODULES && fs.existsSync(path.join(MIGRATIONS, '0041_teacher_class_assignments.sql'));
 
 const mockDb = { client: null, failRpc: null };
 jest.mock('../../services/supabase', () => ({
@@ -85,6 +85,13 @@ describeDb('timetable management on PGlite', () => {
         ('No Kids', 'nokids@x.test', 'parent', null);
       insert into parent_children (parent_email, child_id) values ('parent@x.test', '${KID_A}');
       insert into user_preferences (user_email, data) values ('ravi@alpha.test', '{"teaches":[{"subjects":["Mathematics"]}]}');
+      -- Teaching Classes (aivorah-db 0041) the scenarios below teach in.
+      insert into teacher_class_assignments (school_id, teacher_id, grade, section, subject) values
+        ('${S}', '${RAVI}', 'Grade 3', 'A', 'Mathematics'), ('${S}', '${RAVI}', 'Grade 3', 'B', 'Mathematics'),
+        ('${S}', '${RAVI}', 'Grade 4', 'A', 'Mathematics'),
+        ('${S}', '${NEHA}', 'Grade 3', 'A', 'English'), ('${S}', '${NEHA}', 'Grade 3', 'A', 'Science'),
+        ('${S}', '${NEHA}', 'Grade 3', 'B', 'Mathematics'), ('${S}', '${NEHA}', 'Grade 4', 'A', 'Mathematics'),
+        ('${S}', '${PRIYA}', 'Grade 3', 'B', 'Art'), ('${S}', '${PRIYA}', 'Grade 3', 'B', 'Music'), ('${S}', '${PRIYA}', 'Grade 3', 'A', 'Art');
     `);
   });
 
@@ -385,5 +392,67 @@ describeDb('timetable management on PGlite', () => {
     const c = await request(app).get('/timetable/manage/classes').set(as(ADMIN));
     expect(c.body.programmes).toEqual(['PYP']);
     expect(c.body.classes.find((x) => x.label === 'Grade 3 B')).toMatchObject({ status: 'published', scheduled: [expect.objectContaining({ effectiveFrom: '2099-01-05' })] });
+  });
+
+  // ---------------------------------------------------------- Teaching Classes
+  test('a lesson whose teacher is not assigned that class + subject blocks publishing', async () => {
+    const d = (await request(app).post('/timetable/manage/drafts').set(as(ADMIN)).send({ kind: 'class', grade: 'Grade 4', section: 'A' })).body.draft;
+    const entries = [...d.entries, { day: 'FRI', periodId: 'p3', periodCode: 'P3', type: 'class', subject: 'History', teacherId: RAVI, room: 'R-201' }];
+    const saved = (await request(app).put(`/timetable/manage/drafts/${d.id}`).set(as(ADMIN)).send({ revision: d.revision, entries })).body.draft;
+    const v = await request(app).post('/timetable/manage/validate').set(as(ADMIN)).send({ draftIds: [d.id] });
+    const err = v.body.validation.errors.find((e) => e.code === 'teacher_not_assigned');
+    expect(err).toMatchObject({ day: 'FRI', periodCode: 'P3', teacherName: 'Ravi Kumar', classLabel: 'Grade 4 A' });
+    expect(err.message).toMatch(/not assigned History in Grade 4 A/);
+    expect((await publish([saved])).status).toBe(422);
+    await request(app).delete(`/timetable/manage/drafts/${d.id}`).set(as(ADMIN)).expect(200);
+  });
+
+  test('options list who is assigned (eligible teachers); the overview shows assignments per class', async () => {
+    const o = await request(app).get('/timetable/manage/options').set(as(ADMIN));
+    expect(o.body.assignments).toEqual(expect.arrayContaining([{ teacherId: RAVI, grade: 'Grade 3', section: 'B', subject: 'Mathematics' }]));
+    const a = await request(app).get('/timetable/manage/assignments?grade=Grade 3&section=B').set(as(ADMIN));
+    const c = a.body.classes[0];
+    expect(c.label).toBe('Grade 3 B');
+    expect(c.assignments).toEqual(expect.arrayContaining([expect.objectContaining({ teacherName: 'Ravi Kumar', subject: 'Mathematics', periodsPerWeek: 1 })]));
+    expect(c.lessonsNotAssigned).toBe(0);
+  });
+
+  test('ending a teaching class whose periods are in a scheduled timetable is refused until that is handled', async () => {
+    const [a] = await q("select id, revision from teacher_class_assignments where teacher_id = $1 and grade = 'Grade 3' and section = 'B' and subject = 'Mathematics' and status = 'active'", [RAVI]);
+    const r = await request(app).post(`/timetable/manage/assignments/${a.id}/end`).set(as(ADMIN)).send({ action: 'reassign', toTeacherId: NEHA, revision: a.revision, acknowledgeWarnings: true });
+    expect(r.status).toBe(409);
+    expect(r.body.scheduled).toBe(true);
+    expect((await q('select status from teacher_class_assignments where id = $1', [a.id]))[0].status).toBe('active');
+  });
+
+  test('ending a teaching class with periods: reassign moves them to an assigned teacher in one publish', async () => {
+    const [a] = await q("select id, revision from teacher_class_assignments where teacher_id = $1 and grade = 'Grade 4' and section = 'A' and subject = 'Mathematics' and status = 'active'", [RAVI]);
+    // Not an assigned teacher -> refused, nothing changed.
+    const bad = await request(app).post(`/timetable/manage/assignments/${a.id}/end`).set(as(ADMIN)).send({ action: 'reassign', toTeacherId: PRIYA, revision: a.revision });
+    expect(bad.status).toBe(400);
+    const r = await request(app).post(`/timetable/manage/assignments/${a.id}/end`).set(as(ADMIN)).send({ action: 'reassign', toTeacherId: NEHA, revision: a.revision, acknowledgeWarnings: true });
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ periodsChanged: 1, published: 2 }); // the class + Ravi's own teacher timetable
+    expect((await q('select status from teacher_class_assignments where id = $1', [a.id]))[0].status).toBe('ended');
+    const slot = (await q("select s.teacher_id from timetable_slots s join class_timetables c on c.id = s.timetable_id where c.grade = 'Grade 4' and c.section = 'A' and s.subject_name = 'Mathematics'"))[0];
+    expect(slot.teacher_id).toBe(NEHA);
+    const mine = await request(app).get('/timetable/view/mine').set(as('ravi@alpha.test'));
+    expect(mine.body.entries.map((e) => e.classLabel)).not.toContain('Grade 4 A');
+    expect((await q("select count(*)::int n from timetable_versions where status = 'draft'"))[0].n).toBe(0);
+  });
+
+  test('ending with "leave without a teacher" keeps the periods, teacherless; a stale revision changes nothing', async () => {
+    const [a] = await q("select id, revision from teacher_class_assignments where teacher_id = $1 and grade = 'Grade 4' and section = 'A' and subject = 'Mathematics' and status = 'active'", [NEHA]);
+    const stale = await request(app).post(`/timetable/manage/assignments/${a.id}/end`).set(as(ADMIN)).send({ action: 'unassign', revision: a.revision + 3, acknowledgeWarnings: true });
+    expect(stale.status).toBe(409);
+    expect((await q("select count(*)::int n from timetable_versions where status = 'draft'"))[0].n).toBe(0);
+    expect((await q('select status from teacher_class_assignments where id = $1', [a.id]))[0].status).toBe('active');
+    const ok = await request(app).post(`/timetable/manage/assignments/${a.id}/end`).set(as(ADMIN)).send({ action: 'unassign', revision: a.revision });
+    expect(ok.status).toBe(409); // a 'no teacher' warning needs acknowledging
+    expect(ok.body.needsAcknowledge).toBe(true);
+    const done = await request(app).post(`/timetable/manage/assignments/${a.id}/end`).set(as(ADMIN)).send({ action: 'unassign', revision: a.revision, acknowledgeWarnings: true });
+    expect(done.status).toBe(200);
+    const slot = (await q("select s.teacher_id, s.subject_name from timetable_slots s join class_timetables c on c.id = s.timetable_id where c.grade = 'Grade 4' and c.section = 'A' and s.subject_name = 'Mathematics'"))[0];
+    expect(slot).toEqual({ teacher_id: null, subject_name: 'Mathematics' });
   });
 });

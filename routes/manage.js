@@ -14,6 +14,7 @@ const ops = require('../services/manageOps');
 const files = require('../services/timetableFiles');
 const { validateSettings, settingsImpact, suggestFromTimetables, PROGRAMMES } = require('../services/periodSettings');
 const { checkTimetables } = require('../services/timetableSync');
+const { notifyPublished } = require('../services/timetableNotify');
 const {
   SESSION_TYPES, PERIOD_TYPES, DEFAULT_DAYS, norm, lower, classLabel, classTarget, teacherTarget, normalizePeriodDefs, shapeEntries, todayIn,
 } = require('../services/ttModel');
@@ -89,7 +90,7 @@ router.get('/overview', handle('GET /manage/overview', async (req, res) => {
   ]);
   // Is the live schedule consistent? (Check every live version as a candidate.)
   const live = [...liveClass, ...liveTeacher];
-  const sync = checkTimetables({ candidates: live, live: [], teachers: ctx.teachers, classes: ctx.classes });
+  const sync = checkTimetables({ candidates: live, live: [], teachers: ctx.teachers, classes: ctx.classes, assignments: ctx.assignments });
   const attention = new Set(sync.errors.map((i) => i.targetKey));
 
   const tally = (state, keys) => {
@@ -229,6 +230,8 @@ router.get('/options', handle('GET /manage/options', async (req, res) => {
     rooms: sort(rooms),
     sessionTypes: SESSION_TYPES,
     periodTypes: PERIOD_TYPES,
+    // Teaching Classes: who is assigned which class + subject (eligible teachers).
+    assignments: ctx.assignments.map(({ teacherId, grade, section, subject }) => ({ teacherId, grade, section, subject })),
   });
 }));
 
@@ -634,6 +637,146 @@ router.post('/upload', (req, res, next) => {
   const validation = await ops.validateDrafts(ctx, [draft]);
   await store.setValidation(schoolId, draft.id, ops.storedValidation(validation));
   res.status(201).json({ draft, parse: { issues: parsed.issues, stats: parsed.stats }, validation });
+}));
+
+// ------------------------------------------------------ teaching classes
+// GET /assignments?grade=&section= -> per class: Home Class teacher, Teaching
+// Class assignments with their periods a week, and lessons whose teacher is
+// missing or not assigned.
+router.get('/assignments', handle('GET /manage/assignments', async (req, res) => {
+  const schoolId = req.user.school_id;
+  const ctx = await ops.loadContext(schoolId);
+  const liveClass = await store.liveVersions(schoolId, 'class');
+  const liveBy = new Map(liveClass.map((v) => [v.targetKey, v]));
+  const nameOf = new Map(ctx.teachers.map((t) => [t.id, t.name]));
+  const byEmail = new Map(ctx.teachers.map((t) => [lower(t.email), t]));
+  const want = (c) => (!req.query.grade || lower(c.grade) === lower(req.query.grade)) && (req.query.section === undefined || lower(c.section) === lower(req.query.section));
+  const classes = ctx.classes.filter(want).map((c) => {
+    const live = liveBy.get(classTarget(c.grade, c.section));
+    const lessons = (live?.entries || []).filter((e) => e.type !== 'free');
+    const assigned = ctx.assignments.filter((a) => lower(a.grade) === lower(c.grade) && lower(a.section) === lower(c.section));
+    const isAssigned = (e) => assigned.some((a) => a.teacherId === e.teacherId && lower(a.subject) === lower(e.subject));
+    const home = c.classTeacherEmail ? byEmail.get(lower(c.classTeacherEmail)) : null;
+    return {
+      grade: c.grade, section: c.section, label: c.label, programme: c.programme, students: c.students,
+      homeClassTeacher: home ? { id: home.id, name: home.name } : (c.classTeacherEmail ? { id: null, name: c.classTeacherEmail } : null),
+      published: !!live,
+      periodsPerWeek: lessons.length,
+      subjects: [...new Set(lessons.filter((e) => e.type === 'class').map((e) => e.subject))].sort(),
+      assignments: assigned.map((a) => ({
+        id: a.id, teacherId: a.teacherId, teacherName: nameOf.get(a.teacherId) || 'Teacher', subject: a.subject,
+        periodsPerWeek: lessons.filter((e) => e.teacherId === a.teacherId && lower(e.subject) === lower(a.subject)).length,
+      })).sort((x, y) => x.subject.localeCompare(y.subject) || x.teacherName.localeCompare(y.teacherName)),
+      teachers: new Set(assigned.map((a) => a.teacherId)).size,
+      lessonsWithoutTeacher: lessons.filter((e) => e.type === 'class' && !e.teacherId).length,
+      lessonsNotAssigned: lessons.filter((e) => e.type === 'class' && e.teacherId && !isAssigned(e)).length,
+    };
+  });
+  res.json({ classes });
+}));
+
+// Draft of a target from given entries (based on the current head).
+async function draftWith(ctx, t, base, entries, actor) {
+  const head = await store.headVersion(ctx.schoolId, t.targetKey);
+  return store.insertDraft({
+    school_id: ctx.schoolId, kind: t.kind,
+    grade: t.kind === 'class' ? t.target.grade : null, section: t.kind === 'class' ? t.target.section : null,
+    teacher_id: t.kind === 'teacher' ? t.target.teacherId : null,
+    target_key: t.targetKey, version_no: await store.nextVersionNo(ctx.schoolId, t.targetKey), status: 'draft',
+    title: base.title || `${t.label} Timetable`, period_defs: base.periodDefs, working_days: base.workingDays,
+    entries: shapeEntries(t.kind, t.target, entries, base.periodDefs),
+    based_on_version_id: head ? head.id : null, source: 'edit', created_by: actor, updated_by: actor,
+  });
+}
+
+/**
+ * POST /assignments/:id/end { action: 'unassign' | 'reassign', toTeacherId?, revision, acknowledgeWarnings? }
+ * Ends a Teaching Class whose timetable periods still use it. Its periods in
+ * the class timetable go to another assigned teacher (reassign) or stay
+ * without a teacher (unassign); matching teacher timetables are updated too.
+ * Everything is checked, then the assignment ends and the new versions are
+ * published in ONE transaction (aivorah-db teacher_assignment_end). Nothing is
+ * deleted silently and a failure leaves everything as it was.
+ */
+router.post('/assignments/:id/end', handle('POST /manage/assignments/end', async (req, res) => {
+  const schoolId = req.user.school_id;
+  const ctx = await ops.loadContext(schoolId);
+  const a = await store.getAssignment(schoolId, req.params.id);
+  if (!a || a.status !== 'active') return res.status(404).json({ error: 'This teaching class no longer exists. Reload.' });
+  const action = req.body?.action === 'reassign' ? 'reassign' : 'unassign';
+  const toTeacherId = action === 'reassign' ? norm(req.body?.toTeacherId) : null;
+  const revision = Number(req.body?.revision);
+  const label = classLabel(a.grade, a.section);
+  if (action === 'reassign') {
+    if (!toTeacherId || toTeacherId === a.teacherId || !ctx.teachers.some((t) => t.id === toTeacherId)) return res.status(400).json({ error: 'Choose another teacher of this school.' });
+    const eligible = ctx.assignments.some((x) => x.teacherId === toTeacherId && lower(x.grade) === lower(a.grade) && lower(x.section) === lower(a.section) && lower(x.subject) === lower(a.subject));
+    if (!eligible) return res.status(400).json({ error: `That teacher is not assigned ${a.subject} in ${label}. Assign them first under Teachers → Teaching Classes.` });
+  }
+  const ct = { kind: 'class', target: { grade: a.grade, section: a.section }, targetKey: classTarget(a.grade, a.section), label };
+  const [openClass, scheduled, live] = await Promise.all([
+    store.openDraft(schoolId, ct.targetKey),
+    store.listVersions(schoolId, { targetKey: ct.targetKey, statuses: ['scheduled'], full: true }),
+    store.liveVersion(schoolId, ct.targetKey),
+  ]);
+  const mine = (e) => e.teacherId === a.teacherId && lower(e.subject) === lower(a.subject) && e.type !== 'free';
+  if (openClass && openClass.entries.some(mine)) return res.status(409).json({ error: `${label} has an unpublished timetable draft with these periods. Publish or discard it first.`, draftOpen: true });
+  if (scheduled.some((v) => v.entries.some(mine))) return res.status(409).json({ error: `A scheduled ${label} timetable uses these periods. Change it in Timetable first.`, scheduled: true });
+  if (openClass) return res.status(409).json({ error: `${label} has an unpublished timetable draft. Publish or discard it first.`, draftOpen: true });
+
+  const affected = (live?.entries || []).filter(mine);
+  const created = [];
+  const discardAll = async () => { for (const d of created) await store.updateDraft(schoolId, d.id, d.revision, { status: 'discarded' }, req.user.email).catch(() => {}); };
+  try {
+    if (affected.length) {
+      created.push(await draftWith(ctx, ct, live, live.entries.map((e) => (mine(e) ? { ...e, teacherId: toTeacherId } : e)), req.user.email));
+      // The teachers' own timetables follow the class.
+      const fromT = { kind: 'teacher', target: { teacherId: a.teacherId }, targetKey: teacherTarget(a.teacherId), label: 'Teacher' };
+      const fromLive = await store.liveVersion(schoolId, fromT.targetKey);
+      const inClass = (e) => lower(e.grade) === lower(a.grade) && lower(e.section) === lower(a.section) && lower(e.subject) === lower(a.subject);
+      if (fromLive && fromLive.entries.some(inClass)) {
+        if (await store.openDraft(schoolId, fromT.targetKey)) throw new ops.OpError(409, 'The teacher has an unpublished teacher-timetable draft. Publish or discard it first.');
+        created.push(await draftWith(ctx, fromT, fromLive, fromLive.entries.filter((e) => !inClass(e)), req.user.email));
+      }
+      if (toTeacherId) {
+        const toT = { kind: 'teacher', target: { teacherId: toTeacherId }, targetKey: teacherTarget(toTeacherId), label: 'Teacher' };
+        const toLive = await store.liveVersion(schoolId, toT.targetKey);
+        if (toLive) {
+          if (await store.openDraft(schoolId, toT.targetKey)) throw new ops.OpError(409, 'The new teacher has an unpublished teacher-timetable draft. Publish or discard it first.');
+          const withTimes = affected.map((e) => {
+            const p = live.periodDefs.find((x) => x.id === e.periodId) || {};
+            return { ...e, id: undefined, teacherId: toTeacherId, grade: a.grade, section: a.section, start: p.start || '', end: p.end || '' };
+          });
+          const placed = ops.placeOnPeriods(withTimes, toLive.periodDefs).placed.map(({ start, end, ...e }) => e);
+          created.push(await draftWith(ctx, toT, toLive, [...toLive.entries, ...placed], req.user.email));
+        }
+      }
+    }
+    // Check as if the assignment were already gone.
+    const after = { ...ctx, assignments: ctx.assignments.filter((x) => x.id !== a.id) };
+    const validation = created.length ? await ops.validateDrafts(after, created) : null;
+    if (validation && !validation.ok) {
+      await discardAll();
+      return res.status(422).json({ error: 'These changes would leave the timetable with problems. Nothing was changed.', validation });
+    }
+    if (validation && validation.warnings.length && !req.body?.acknowledgeWarnings) {
+      await discardAll();
+      return res.status(409).json({ error: 'Review the warnings, then confirm again.', validation, needsAcknowledge: true });
+    }
+    const previous = new Map();
+    for (const d of created) previous.set(d.targetKey, await store.liveVersion(schoolId, d.targetKey));
+    await store.endAssignment(schoolId, {
+      assignmentId: a.id, revision: Number.isInteger(revision) ? revision : a.revision, actor: req.user.email,
+      reason: action === 'reassign' ? 'reassigned' : 'unassigned', drafts: created, schoolRevision: validation ? validation.schoolRevision : null,
+    });
+    if (created.length) {
+      const published = await Promise.all(created.map((d) => store.getVersion(schoolId, d.id)));
+      notifyPublished(schoolId, published, previous, { email: req.user.email, role: req.user.role }).catch(() => {});
+    }
+    res.json({ ok: true, periodsChanged: affected.length, published: created.length, validation });
+  } catch (err) {
+    await discardAll();
+    throw err;
+  }
 }));
 
 // Class timetable PDF -> entries on this class's bell schedule (AI reading; see services/timetableImport).

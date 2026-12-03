@@ -17,6 +17,9 @@
  *     missing_class          a teacher lesson for a class the school does not have
  *     mismatch               the teacher timetable and the class timetable disagree
  *                            (only for teachers who have their own timetable)
+ *     teacher_not_assigned   a lesson whose teacher is not assigned that class and
+ *                            subject (Teaching Classes); only a warning for sports,
+ *                            library, activity, assembly and meeting sessions
  *   warnings (shown, do not block)
  *     no_teacher, duplicate_entry, room_shared (sports/assembly/activity spaces),
  *     room_mismatch, pending_conflict (clashes with another unpublished draft)
@@ -72,13 +75,18 @@ function overlaps(a, b) {
 
 const sameClass = (a, b) => lower(a.grade) === lower(b.grade) && lower(a.section) === lower(b.section);
 
-function checkTimetables({ candidates = [], live = [], pending = [], teachers = [], classes = [] }) {
+// assignments: [{ teacherId, grade, section, subject }] active Teaching Classes
+// (aivorah-db 0041); leave it out to skip the teacher_not_assigned check.
+function checkTimetables({ candidates = [], live = [], pending = [], teachers = [], classes = [], assignments }) {
   const errors = [];
   const warnings = [];
   const teacherName = new Map(teachers.map((t) => [t.id, t.name || 'A teacher']));
   const nameOf = (id) => teacherName.get(id) || 'Unknown teacher';
   const classSet = new Set(classes.map((c) => `${lower(c.grade)}|${lower(c.section)}`));
   const candidateIds = new Set(candidates.map((c) => c.id));
+  const assigned = Array.isArray(assignments)
+    ? new Set(assignments.map((a) => `${a.teacherId}|${lower(a.grade)}|${lower(a.section)}|${lower(a.subject)}`))
+    : null;
 
   const where = (s) => `${DAY_NAMES[s.day] || s.day} ${s.periodCode}${s.timeLabel ? ` (${s.timeLabel})` : ''}`;
   const issue = (list, code, s, message, extra = {}) => list.push({
@@ -130,6 +138,12 @@ function checkTimetables({ candidates = [], live = [], pending = [], teachers = 
       if (NEEDS_SUBJECT.has(s.type) && !s.subject) issue(errors, 'missing_subject', s, `${where(s)} has no subject.`);
       if (s.teacherId && !teacherName.has(s.teacherId)) issue(errors, 'missing_teacher', s, `${where(s)}: the teacher is not in this school any more.`);
       if (c.kind === 'class' && s.type === 'class' && !s.teacherId) issue(warnings, 'no_teacher', s, `${where(s)} ${s.subject || ''} has no teacher.`.replace(/\s+\./, '.'));
+      // Teaching Classes: the teacher must be assigned this class + subject.
+      if (assigned && s.teacherId && teacherName.has(s.teacherId) && s.grade && s.type !== 'free'
+        && !assigned.has(`${s.teacherId}|${lower(s.grade)}|${lower(s.section)}|${lower(s.subject)}`)) {
+        const msg = `${nameOf(s.teacherId)} is not assigned ${s.subject || s.type} in ${classLabel(s.grade, s.section)} (${where(s)}). Add it under Teachers → Teaching Classes, or choose an assigned teacher.`;
+        issue(s.type === 'class' ? errors : warnings, 'teacher_not_assigned', s, msg);
+      }
       if (c.kind === 'teacher' && NEEDS_CLASS.has(s.type)) {
         if (!s.grade) issue(errors, 'missing_class', s, `${where(s)} ${s.subject}: choose the grade and section.`);
         else if (!classSet.has(`${lower(s.grade)}|${lower(s.section)}`)) issue(errors, 'missing_class', s, `${where(s)}: ${classLabel(s.grade, s.section)} is not a class in this school.`);
